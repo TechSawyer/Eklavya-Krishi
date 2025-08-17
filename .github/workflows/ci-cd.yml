@@ -1,0 +1,394 @@
+name: Eklavya Krishi CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+  release:
+    types: [ published ]
+
+env:
+  PYTHON_VERSION: '3.9'
+  NODE_VERSION: '18'
+  POSTGRES_VERSION: '13'
+  REDIS_VERSION: '6'
+
+jobs:
+  # Backend Testing & Quality
+  backend-test:
+    name: Backend Tests & Quality
+    runs-on: ubuntu-latest
+    
+    services:
+      postgres:
+        image: postgres:${{ env.POSTGRES_VERSION }}
+        env:
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: test_eklavya_krishi
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5433:5432
+      
+      redis:
+        image: redis:${{ env.REDIS_VERSION }}
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6380:6379
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+      with:
+        fetch-depth: 0
+
+    - name: Set up Python ${{ env.PYTHON_VERSION }}
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+
+    - name: Cache Python dependencies
+      uses: actions/cache@v3
+      with:
+        path: ~/.cache/pip
+        key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
+        restore-keys: |
+          ${{ runner.os }}-pip-
+
+    - name: Install Python dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r backend/requirements.txt
+        pip install pytest pytest-asyncio pytest-cov pytest-mock
+
+    - name: Run linting
+      run: |
+        cd backend
+        pip install black isort flake8 mypy
+        black --check --diff .
+        isort --check-only --diff .
+        flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+        mypy . --ignore-missing-imports
+
+    - name: Run backend tests
+      env:
+        DATABASE_URL: postgresql://test_user:test_password@localhost:5433/test_eklavya_krishi
+        REDIS_URL: redis://localhost:6380
+        TEST_MODE: true
+        OPENAI_API_KEY: test_key
+      run: |
+        cd backend
+        pytest tests/ -v --cov=. --cov-report=xml --cov-report=html
+
+    - name: Upload coverage to Codecov
+      uses: codecov/codecov-action@v3
+      with:
+        file: ./backend/coverage.xml
+        flags: backend
+        name: backend-coverage
+
+  # Frontend Testing & Quality
+  frontend-test:
+    name: Frontend Tests & Quality
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+
+    - name: Set up Node.js ${{ env.NODE_VERSION }}
+      uses: actions/setup-node@v3
+      with:
+        node-version: ${{ env.NODE_VERSION }}
+        cache: 'npm'
+        cache-dependency-path: frontend/package-lock.json
+
+    - name: Install frontend dependencies
+      run: |
+        cd frontend
+        npm ci
+
+    - name: Run frontend linting
+      run: |
+        cd frontend
+        npm run lint
+
+    - name: Run frontend tests
+      run: |
+        cd frontend
+        npm test -- --coverage --watchAll=false
+
+    - name: Upload frontend coverage
+      uses: codecov/codecov-action@v3
+      with:
+        file: ./frontend/coverage/lcov.info
+        flags: frontend
+        name: frontend-coverage
+
+  # Security Scanning
+  security-scan:
+    name: Security & Dependency Scan
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+
+    - name: Set up Python ${{ env.PYTHON_VERSION }}
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+
+    - name: Set up Node.js ${{ env.NODE_VERSION }}
+      uses: actions/setup-node@v3
+      with:
+        node-version: ${{ env.NODE_VERSION }}
+
+    - name: Run safety check (Python)
+      run: |
+        pip install safety
+        safety check --json --output safety-report.json || true
+
+    - name: Run npm audit (Node.js)
+      run: |
+        cd frontend
+        npm audit --audit-level moderate --json > npm-audit.json || true
+
+    - name: Upload security reports
+      uses: actions/upload-artifact@v3
+      with:
+        name: security-reports
+        path: |
+          safety-report.json
+          frontend/npm-audit.json
+
+  # Docker Build & Test
+  docker-build:
+    name: Docker Build & Test
+    runs-on: ubuntu-latest
+    needs: [backend-test, frontend-test]
+    
+    if: github.event_name == 'push' || github.event_name == 'release'
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v2
+
+    - name: Login to Docker Hub
+      uses: docker/login-action@v2
+      with:
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+    - name: Build and test Docker images
+      run: |
+        docker build -t eklavya-krishi-backend:test ./backend
+        docker build -t eklavya-krishi-frontend:test ./frontend
+        
+        # Test backend container
+        docker run --rm eklavya-krishi-backend:test python -c "import sys; print('Backend container test passed')"
+        
+        # Test frontend container
+        docker run --rm eklavya-krishi-frontend:test node -e "console.log('Frontend container test passed')"
+
+    - name: Build and push production images
+      if: github.event_name == 'release'
+      run: |
+        # Build with production tags
+        docker build -t ${{ secrets.DOCKERHUB_USERNAME }}/eklavya-krishi-backend:${{ github.event.release.tag_name }} ./backend
+        docker build -t ${{ secrets.DOCKERHUB_USERNAME }}/eklavya-krishi-frontend:${{ github.event.release.tag_name }} ./frontend
+        
+        # Push to Docker Hub
+        docker push ${{ secrets.DOCKERHUB_USERNAME }}/eklavya-krishi-backend:${{ github.event.release.tag_name }}
+        docker push ${{ secrets.DOCKERHUB_USERNAME }}/eklavya-krishi-frontend:${{ github.event.release.tag_name }}
+
+  # Integration Tests
+  integration-test:
+    name: Integration Tests
+    runs-on: ubuntu-latest
+    needs: [backend-test, frontend-test]
+    
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+
+    services:
+      postgres:
+        image: postgres:${{ env.POSTGRES_VERSION }}
+        env:
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: test_eklavya_krishi
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5433:5432
+      
+      redis:
+        image: redis:${{ env.REDIS_VERSION }}
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6380:6379
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+
+    - name: Set up Python ${{ env.PYTHON_VERSION }}
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+
+    - name: Set up Node.js ${{ env.NODE_VERSION }}
+      uses: actions/setup-node@v3
+      with:
+        node-version: ${{ env.NODE_VERSION }}
+
+    - name: Install dependencies
+      run: |
+        pip install -r backend/requirements.txt
+        cd frontend && npm ci
+
+    - name: Run integration tests
+      env:
+        DATABASE_URL: postgresql://test_user:test_password@localhost:5433/test_eklavya_krishi
+        REDIS_URL: redis://localhost:6380
+        TEST_MODE: true
+      run: |
+        # Start backend
+        cd backend
+        python -m uvicorn main:app --host 0.0.0.0 --port 8000 &
+        BACKEND_PID=$!
+        
+        # Wait for backend to start
+        sleep 10
+        
+        # Start frontend
+        cd ../frontend
+        npm start &
+        FRONTEND_PID=$!
+        
+        # Wait for frontend to start
+        sleep 30
+        
+        # Run integration tests
+        cd ../backend
+        pytest tests/test_integration.py -v
+        
+        # Cleanup
+        kill $BACKEND_PID $FRONTEND_PID
+
+  # Performance Testing
+  performance-test:
+    name: Performance Tests
+    runs-on: ubuntu-latest
+    needs: [backend-test, frontend-test]
+    
+    if: github.event_name == 'push' || github.event_name == 'release'
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+
+    - name: Set up Python ${{ env.PYTHON_VERSION }}
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+
+    - name: Install performance testing tools
+      run: |
+        pip install locust pytest-benchmark
+
+    - name: Run performance tests
+      run: |
+        cd backend
+        # Run load testing with Locust
+        locust -f tests/performance/locustfile.py --headless -u 10 -r 2 --run-time 30s --html performance-report.html
+        
+        # Run benchmark tests
+        pytest tests/test_performance.py --benchmark-only
+
+    - name: Upload performance reports
+      uses: actions/upload-artifact@v3
+      with:
+        name: performance-reports
+        path: |
+          backend/performance-report.html
+          backend/.pytest_cache/
+
+  # Deployment (Production)
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [docker-build, integration-test, performance-test]
+    
+    if: github.event_name == 'release' && github.ref == 'refs/tags/v*'
+    
+    environment: production
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+
+    - name: Deploy to production server
+      run: |
+        echo "Deploying version ${{ github.event.release.tag_name }} to production"
+        # Add your deployment commands here
+        # Example: kubectl apply, docker-compose up, etc.
+
+    - name: Run health checks
+      run: |
+        echo "Running health checks on production deployment"
+        # Add health check commands here
+
+    - name: Notify deployment success
+      run: |
+        echo "Production deployment completed successfully!"
+
+  # Notifications
+  notify:
+    name: Notify Team
+    runs-on: ubuntu-latest
+    needs: [backend-test, frontend-test, security-scan, docker-build]
+    
+    if: always()
+
+    steps:
+    - name: Notify on success
+      if: success()
+      run: |
+        echo "✅ All checks passed successfully!"
+        # Add notification logic (Slack, email, etc.)
+
+    - name: Notify on failure
+      if: failure()
+      run: |
+        echo "❌ Some checks failed. Please review the logs."
+        # Add failure notification logic
+
+    - name: Create deployment summary
+      run: |
+        echo "## 🚀 Deployment Summary" >> $GITHUB_STEP_SUMMARY
+        echo "- Backend Tests: ${{ needs.backend-test.result }}" >> $GITHUB_STEP_SUMMARY
+        echo "- Frontend Tests: ${{ needs.frontend-test.result }}" >> $GITHUB_STEP_SUMMARY
+        echo "- Security Scan: ${{ needs.security-scan.result }}" >> $GITHUB_STEP_SUMMARY
+        echo "- Docker Build: ${{ needs.docker-build.result }}" >> $GITHUB_STEP_SUMMARY
+        echo "- Integration Tests: ${{ needs.integration-test.result }}" >> $GITHUB_STEP_SUMMARY
+        echo "- Performance Tests: ${{ needs.performance-test.result }}" >> $GITHUB_STEP_SUMMARY
