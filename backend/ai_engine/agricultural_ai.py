@@ -26,6 +26,8 @@ from langchain.callbacks import get_openai_callback
 from ..core.config import settings
 from ..core.database import cache, AgriculturalQuery, User, get_db_context
 from .multilingual_processor import MultilingualProcessor
+from transformers import AutoTokenizer, AutoModelForSeq2SeqLM, pipeline
+from langchain.llms import HuggingFacePipeline
 
 logger = logging.getLogger(__name__)
 
@@ -78,11 +80,31 @@ class AdvancedAgriculturalAI:
                 )
                 logger.info("OpenAI models initialized successfully")
             else:
-                # Fallback to HuggingFace
+                # Fallback to local Hugging Face models (FREE)
+                # 1) Embeddings via sentence-transformers
                 self.embeddings = HuggingFaceEmbeddings(
                     model_name="sentence-transformers/all-MiniLM-L6-v2",
                     cache_folder="./models"
                 )
+                # 2) Text generation via FLAN-T5 (small/base size for CPU)
+                hf_model_name = getattr(settings, "huggingface_model", "google/flan-t5-base")
+                try:
+                    tokenizer = AutoTokenizer.from_pretrained(hf_model_name)
+                    model = AutoModelForSeq2SeqLM.from_pretrained(hf_model_name)
+                    text2text = pipeline(
+                        task="text2text-generation",
+                        model=model,
+                        tokenizer=tokenizer,
+                        max_new_tokens=min(256, settings.openai_max_tokens),
+                        temperature=settings.openai_temperature
+                    )
+                    self.llm = HuggingFacePipeline(pipeline=text2text)
+                    self.chat_model = self.llm
+                    logger.info(f"Local HuggingFace model initialized: {hf_model_name}")
+                except Exception as hf_e:
+                    logger.error(f"Failed to initialize local HF model: {hf_e}")
+                    # Fall back to mock models for safety
+                    self._setup_mock_models()
                 logger.info("HuggingFace embeddings initialized as fallback")
                 
         except Exception as e:
@@ -451,7 +473,11 @@ class AdvancedAgriculturalAI:
                 "agricultural_terms": agricultural_terms,
                 "code_switching_info": code_switching_info,
                 "processing_time_ms": processing_time_ms,
-                "model_used": settings.openai_model if settings.openai_api_key else "mock_model",
+                "model_used": (
+                    settings.openai_model if settings.openai_api_key else (
+                        getattr(settings, "huggingface_model", "hf-local") if self.chat_model is not None else "mock_model"
+                    )
+                ),
                 "agricultural_context": agricultural_context,
                 "timestamp": datetime.utcnow().isoformat()
             }

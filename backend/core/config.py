@@ -36,7 +36,7 @@ class Settings(BaseSettings):
     openai_max_tokens: int = 2000
     openai_temperature: float = 0.7
     huggingface_token: Optional[str] = None
-    huggingface_model: str = "microsoft/DialoGPT-medium"
+    huggingface_model: str = "google/flan-t5-base"
     
     # Vector Database
     vector_db_type: str = "chroma"  # chroma, faiss, pinecone
